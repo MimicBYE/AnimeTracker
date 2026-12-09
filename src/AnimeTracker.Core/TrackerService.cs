@@ -46,7 +46,7 @@ public partial class TrackerService {
  public string FilePath(string name) {return Files.PathFor(name);}
  public void Notify() {if(Changed!=null)Changed();}
  public void Reload() {
-  generation++;foreach(var root in Files.Roots)Directory.CreateDirectory(root);Error="";ReadOnly=ChoicesBlocked=ArcsBlocked=false;
+  generation++;catalogRecoveryChecked.Clear();foreach(var root in Files.Roots)Directory.CreateDirectory(root);Error="";ReadOnly=ChoicesBlocked=ArcsBlocked=false;
   var opened=LibraryStorage.Open(LibraryPath);Library=opened.Library;ReadOnly=opened.ReadOnly;Error=opened.Message;
   try{Choices=WatchChoices.Load(Files.Choices);}catch(Exception e){Choices=new WatchChoices();ChoicesBlocked=true;Error+=" "+e.Message;}
   try{Arcs=ArcData.Load(Files.Arcs);}catch(Exception e){Arcs=new List<AnimeArc>();ArcsBlocked=true;Error+=" Не удалось прочитать арки: "+e.Message;}
