@@ -34,6 +34,7 @@ public static class TrackerServiceTests {
  }
  public static async Task Run(string root) {
   root=Path.Combine(root,"svc");Directory.CreateDirectory(root);
+  await CatalogRecovery(root);
   var files=new TrackerFiles(root);bool escaped=false;try{files.PathFor(Path.Combine("..","outside.xml"));}catch(ArgumentException){escaped=true;}Check(escaped,"data path escaped root");
   var nested=Open(root,"nested");bool rejected=false;try{nested.ImportWindowsFolder(root);}catch(ArgumentException){rejected=true;}Check(rejected&&Directory.Exists(nested.Root),"ancestor folder migration accepted");
   foreach(var status in MalImport.StatusKeys) {
@@ -108,6 +109,39 @@ public static class TrackerServiceTests {
   var serialCatalog=new FakeCatalog();var serial=Open(root,"serial",serialCatalog);Seed(serial);var hold=new TaskCompletionSource<List<CatalogEntry>>();serialCatalog.Reply=ids=>hold.Task;
   var running=serial.RefreshEpisodes(true,CancellationToken.None);var queuedCancel=new CancellationTokenSource();var queued=serial.RefreshMetadata(new[]{22},queuedCancel.Token);Check(serialCatalog.Requests.Count==1,"metadata overlapped refresh");queuedCancel.Cancel();await Cancelled(queued);hold.SetResult(Entries(serialCatalog.Requests[0]));await running;
   serialCatalog.Reply=ids=>Task.FromResult(Entries(ids));await serial.RefreshMetadata(new[]{22},CancellationToken.None);Check(serialCatalog.Requests.Count==2&&serial.Metadata.ContainsKey(22),"catalog gate not released after cancelled wait");queuedCancel.Dispose();
+ }
+ static async Task CatalogRecovery(string root) {
+  var fake=new FakeCatalog();fake.Reply=ids=>Task.FromResult(Entries(ids).Select(e=>{e.English="Title "+e.Id;e.Japanese="日本語 "+e.Id;e.Romaji="Romaji "+e.Id;e.CoverUrl="https://example.invalid/"+e.Id+".jpg";e.Genres="Драма";e.AiringStatus="released";return e;}).ToList());
+  var current=Open(root,"catalog-recovery",fake);var source=MalFile(root);var imported=MalImport.Read(source);
+  current.CommitMal(source,imported,false);var anime=current.Library.Items.Single();var before=anime.Copy();
+  await current.RefreshEpisodes(false,CancellationToken.None);
+  Check(fake.Requests.Count==1&&fake.Requests[0].SequenceEqual(new[]{21}),"MAL-only library never requests Shikimori metadata");
+  Check(anime.CatalogId==21&&anime.Title=="Каталог 21"&&anime.CoverUrl.Length>0&&anime.Genres=="Драма"&&anime.Japanese=="日本語 21","MAL metadata not restored");
+  PersonalSame(before,anime);Same(anime,Open(root,"catalog-recovery").Library.Items.Single(),false);
+  var noId=current.AddManual("Запись без ID");await current.RefreshEpisodes(false,CancellationToken.None);Check(fake.Requests.Count==1&&noId.CatalogId==0,"restored completed/manual anime fetched repeatedly");
+  var details=fake.Reply;
+  var linkedCatalog=new FakeCatalog{Reply=details};var linkedService=Open(root,"catalog-linked-english",linkedCatalog);var existing=Seed(linkedService,21,"completed");existing.Title=existing.English;existing.AiringStatus="released";existing.EpisodesChecked=Now;linkedService.Save();var existingPersonal=existing.Copy();await linkedService.RefreshEpisodes(false,CancellationToken.None);Check(existing.Title=="Каталог 21","already-linked released anime kept English title");PersonalSame(existingPersonal,existing);
+  foreach(var status in MalImport.StatusKeys) {
+   var catalog=new FakeCatalog{Reply=details};var service=Open(root,"catalog-status-"+status,catalog);var incoming=MalImport.Read(source);incoming[0].Status=status;incoming[0].Notes="Моя заметка";incoming[0].Rewatching=true;incoming[0].RewatchEpisode=3;
+   service.CommitMal(source,incoming,false);var item=service.Library.Items.Single();var personal=item.Copy();await service.RefreshEpisodes(false,CancellationToken.None);
+   Check(item.Title=="Каталог 21","status excluded from catalog recovery: "+status);PersonalSame(personal,item);
+  }
+  DateTime clock=Now;var mismatchCatalog=new FakeCatalog{Reply=ids=>Task.FromResult(new List<CatalogEntry>{new CatalogEntry{Id=21,MalId=999,Russian="Чужое аниме",CoverUrl="https://example.invalid/wrong"}})};
+  var mismatch=Open(root,"catalog-mismatch",mismatchCatalog,()=>clock);mismatch.ImportMal(source,false);var unmapped=mismatch.Library.Items.Single();var untouched=unmapped.Copy();
+  await mismatch.RefreshEpisodes(false,CancellationToken.None);Same(untouched,unmapped,false);await mismatch.RefreshEpisodes(false,CancellationToken.None);Check(mismatchCatalog.Requests.Count==1,"unresolved MAL lookup repeated without backoff");
+  clock=clock.AddHours(6);await mismatch.RefreshEpisodes(false,CancellationToken.None);Check(mismatchCatalog.Requests.Count==2,"unresolved MAL lookup never retried");await mismatch.RefreshEpisodes(true,CancellationToken.None);Check(mismatchCatalog.Requests.Count==3,"manual recovery cannot bypass backoff");
+  var absentCatalog=new FakeCatalog{Reply=ids=>Task.FromResult(new List<CatalogEntry>())};var absent=Open(root,"catalog-absent",absentCatalog);absent.ImportMal(source,false);await absent.RefreshEpisodes(false,CancellationToken.None);await absent.RefreshEpisodes(false,CancellationToken.None);Check(absentCatalog.Requests.Count==1&&absent.Library.Items.Single().CatalogId==0,"empty response retried or linked");
+  var failureCatalog=new FakeCatalog{Reply=details};var failed=Open(root,"catalog-recovery-write",failureCatalog);failed.ImportMal(source,false);var old=failed.Library.Items.Single();var oldSnapshot=old.Copy();var bytes=File.ReadAllText(failed.LibraryPath);Directory.CreateDirectory(failed.LibraryPath+".tmp");bool writeFailed=false;
+  try{await failed.RefreshEpisodes(false,CancellationToken.None);}catch(IOException){writeFailed=true;}catch(UnauthorizedAccessException){writeFailed=true;}
+  Check(writeFailed&&File.ReadAllText(failed.LibraryPath)==bytes,"recovery write error lost original file");Same(oldSnapshot,old,false);Directory.Delete(failed.LibraryPath+".tmp");await failed.RefreshEpisodes(false,CancellationToken.None);Check(old.CatalogId==21,"failed recovery could not retry");
+  var concurrentCatalog=new FakeCatalog();var pending=new TaskCompletionSource<List<CatalogEntry>>();concurrentCatalog.Reply=ids=>pending.Task;var concurrent=Open(root,"catalog-live",concurrentCatalog);concurrent.ImportMal(source,false);var live=concurrent.Library.Items.Single();concurrent.Personal(live,"watching",8);
+  var running=concurrent.RefreshEpisodes(false,CancellationToken.None);concurrent.Increment(live);concurrent.Update(live,"Моё название",live.Watched,live.Total,"on_hold",10,"Новая заметка");var livePersonal=live.Copy();pending.SetResult(await details(new[]{21}));await running;
+  Check(live.Title=="Моё название"&&live.CoverUrl.Length>0,"recovery overwrote custom title or did not fill metadata");PersonalSame(livePersonal,live);Same(live,Open(root,"catalog-live").Library.Items.Single(),false);
+  var sparseCatalog=new FakeCatalog{Reply=ids=>Task.FromResult(new List<CatalogEntry>{new CatalogEntry{Id=21,MalId=21,AiringStatus="released"}})};var sparse=Open(root,"catalog-sparse",sparseCatalog);var linked=Seed(sparse);linked.Title=linked.English;linked.AiringStatus="released";sparse.Save();var saved=linked.Copy();await sparse.RefreshEpisodes(false,CancellationToken.None);
+  Check(linked.Title==saved.Title&&linked.English==saved.English&&linked.CoverUrl==saved.CoverUrl&&linked.Japanese==saved.Japanese&&linked.Romaji==saved.Romaji&&linked.Genres==saved.Genres,"empty catalogue fields erased existing metadata");PersonalSame(saved,linked);
+ }
+ static void PersonalSame(Anime before,Anime after) {
+  foreach(var field in typeof(Anime).GetFields().Where(f=>new[]{"Id","MalId","Watched","Status","Score","Notes","MalXml","Rewatching","RewatchEpisode","Updated"}.Contains(f.Name)))Check(Object.Equals(field.GetValue(before),field.GetValue(after)),"catalog recovery changed personal "+field.Name);
  }
 }
 }
